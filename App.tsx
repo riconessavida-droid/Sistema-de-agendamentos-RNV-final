@@ -14,6 +14,7 @@ import { ClientCardMobile } from './ClientCardMobile';
 import {
   STATUS_OPTIONS, GROUP_COLORS, getNextMonths, getMonthLabel, MEETING_LABEL_TEXTS
 } from './constants';
+import { baixarContratoPdf } from './contratoPdf';
 import { ClientForm } from './ClientForm';
 import { RemindersPanel } from './RemindersPanel';
 import { Auth } from './Auth';
@@ -589,6 +590,33 @@ const [billingPaymentStatus, setBillingPaymentStatus] = useState<Record<string, 
     const hoje = new Date();
     hoje.setHours(0, 0, 0, 0);
     return hoje >= quartaCobranca;
+  };
+
+  /**
+   * Baixar o contrato assinado do cliente.
+   *
+   * A função contract-pdf devolve um link do nosso Storage, gerado na
+   * hora. Quando o contrato ainda não está guardado (todos os antigos),
+   * ela busca no D4Sign naquele instante e guarda — por isso o primeiro
+   * clique de cada cliente demora alguns segundos e os seguintes são
+   * imediatos. O id em `contratoBaixando` é o que troca o rótulo do
+   * botão daquele cliente, e só dele.
+   */
+  const [contratoBaixando, setContratoBaixando] = useState<string | null>(null);
+
+  const handleDownloadContract = async (client: Client) => {
+    if (contratoBaixando) return;
+    setContratoBaixando(client.id);
+    try {
+      const resultado = await baixarContratoPdf(client);
+      if (!resultado.ok) {
+        alert(`Não consegui baixar o contrato de ${client.name}.\n\n${resultado.error ?? 'erro inesperado'}`);
+      }
+    } finally {
+      // No finally para o botão nunca ficar preso em "Baixando..." se
+      // algo estourar no caminho.
+      setContratoBaixando(null);
+    }
   };
 
 const addClient = async (data: Omit<Client, 'id' | 'statusByMonth' | 'groupColor' | 'sequenceInMonth'>) => {
@@ -1704,6 +1732,8 @@ const billingData = useMemo(() => {
                     onEdit={handleEditClick}
                     onDelete={deleteClient}
                     onToggleContract={c => updateClient(c.id, { contractSigned: !c.contractSigned })}
+                    onDownloadContract={handleDownloadContract}
+                    downloadingContract={contratoBaixando === client.id}
                     onExtraMeetings={updateExtraMeetings}
                     onMeetingChange={updateMeetingData}
                   />
@@ -1785,26 +1815,38 @@ const billingData = useMemo(() => {
                                   {client.contractSigned ? 'Contrato Assinado' : 'Contrato Pendente'}
                                 </button>
                                 {/*
-                                  O PDF que o d4sign-sync baixou. Só aparece
-                                  quando existe — sem isso o arquivo ficaria
-                                  guardado no banco sem nenhum jeito de
-                                  chegar nele pela tela.
+                                  O contrato assinado.
+
+                                  Aparece para QUEM TEM CONTRATO ASSINADO, e
+                                  não só para quem tem endereço guardado na
+                                  ficha como antes: o endereço antigo vencia
+                                  em minutos, então quase toda ficha estava
+                                  com ele vazio ou morto — e sem botão não
+                                  havia nem como pedir o arquivo.
                                 */}
-                                {client.contractPdfUrl && (
-                                  <a
-                                    href={client.contractPdfUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className={`text-[8px] font-black px-2 py-0.5 rounded-full uppercase mt-1 ml-1 inline-flex items-center gap-1 transition-all ${
+                                {(client.contractSigned || client.contractPdfUrl) && (
+                                  <button
+                                    onClick={() => handleDownloadContract(client)}
+                                    disabled={contratoBaixando === client.id}
+                                    className={`text-[8px] font-black px-2 py-0.5 rounded-full uppercase mt-1 ml-1 inline-flex items-center gap-1 transition-all disabled:opacity-60 ${
                                       orange
                                         ? 'bg-white/30 text-white hover:bg-white/40'
                                         : 'bg-slate-100 text-slate-600 border border-slate-300 hover:bg-slate-200'
                                     }`}
                                     title="Baixar o contrato assinado (PDF do D4Sign)"
                                   >
-                                    <Download className="w-2.5 h-2.5" />
-                                    Baixar PDF
-                                  </a>
+                                    {contratoBaixando === client.id ? (
+                                      <>
+                                        <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                                        Baixando
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Download className="w-2.5 h-2.5" />
+                                        Baixar PDF
+                                      </>
+                                    )}
+                                  </button>
                                 )}
                                 {/* Preencheu errado: mostra o motivo pra assistente saber o que cobrar */}
                                 {client.contractIssue && (

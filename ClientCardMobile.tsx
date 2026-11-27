@@ -43,6 +43,12 @@ interface ClientCardMobileProps {
   onEdit: (client: Client) => void;
   onDelete: (id: string) => void;
   onToggleContract: (client: Client) => void;
+  /**
+   * Baixar o contrato assinado. Quem faz a conta é o App, que é dono do
+   * "está baixando" — aqui só o rótulo do botão muda.
+   */
+  onDownloadContract: (client: Client) => void;
+  downloadingContract?: boolean;
   onExtraMeetings: (id: string, delta: number) => void;
   onMeetingChange: (
     clientId: string,
@@ -53,7 +59,8 @@ interface ClientCardMobileProps {
 
 export function ClientCardMobile({
   client, cycle, inactive, orange, statusOptions, meetingLabels,
-  getMonthLabel, onEdit, onDelete, onToggleContract, onExtraMeetings, onMeetingChange
+  getMonthLabel, onEdit, onDelete, onToggleContract, onDownloadContract,
+  downloadingContract = false, onExtraMeetings, onMeetingChange
 }: ClientCardMobileProps) {
   const tomCabecalho = orange
     ? 'bg-orange-500 text-white'
@@ -103,18 +110,23 @@ export function ClientCardMobile({
                 {client.contractSigned ? 'Assinado' : 'Pendente'}
               </button>
 
-              {client.contractPdfUrl && (
-                <a
-                  href={client.contractPdfUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className={`text-[8px] font-black px-2 py-0.5 rounded-full uppercase inline-flex items-center gap-1 ${
+              {/*
+                Mesma regra do computador: aparece para quem tem contrato
+                assinado, não só para quem tem endereço guardado — o
+                endereço antigo vencia em minutos e deixava a ficha sem
+                botão nenhum.
+              */}
+              {(client.contractSigned || client.contractPdfUrl) && (
+                <button
+                  onClick={() => onDownloadContract(client)}
+                  disabled={downloadingContract}
+                  className={`text-[8px] font-black px-2 py-0.5 rounded-full uppercase inline-flex items-center gap-1 disabled:opacity-60 ${
                     orange ? 'bg-white/30 text-white' : 'bg-slate-100 text-slate-600 border border-slate-300'
                   }`}
                 >
                   <Download className="w-2.5 h-2.5" />
-                  PDF
-                </a>
+                  {downloadingContract ? 'Baixando' : 'PDF'}
+                </button>
               )}
             </div>
 

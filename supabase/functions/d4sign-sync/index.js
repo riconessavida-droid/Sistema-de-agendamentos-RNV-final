@@ -42,6 +42,11 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 const API_BASE = "https://secure.d4sign.com.br/api/v1";
 
+// Balde privado do Storage onde os contratos assinados ficam guardados
+// (criado pela migration 020). Quem entrega o download para a tela é a
+// função contract-pdf, com a chave de serviço.
+const PDF_BUCKET = "contratos";
+
 // Teto de requisições por rodada. O plano permite 10/hora; deixamos folga
 // porque uma retentativa do cron pode cair na mesma hora.
 const MAX_REQUESTS = 7;
@@ -176,6 +181,54 @@ function parseD4SignDate(value) {
   }
   const parsed = new Date(s);
   return isNaN(parsed.getTime()) ? null : parsed;
+}
+
+/**
+ * Guarda o PDF do contrato no balde "contratos" e devolve o caminho.
+ *
+ * POR QUE NÃO BASTA O ENDEREÇO: o que o D4Sign devolve no /download é um
+ * endereço TEMPORÁRIO, que vence em poucos minutos. Guardar a string em
+ * clients.contract_pdf_url foi o que fez o botão "Baixar PDF" nunca
+ * funcionar uma única vez: quando o Eduardo clicava, horas depois, o
+ * endereço estava morto. Aqui os BYTES são baixados no instante em que o
+ * endereço ainda está vivo, e o arquivo passa a ser nosso.
+ *
+ * O arquivo se chama pelo uuid do documento: estável, único, e um
+ * contrato novo do mesmo cliente não sobrescreve o antigo.
+ *
+ * Este fetch vai no armazenamento do D4Sign, não na API — não gasta do
+ * teto de 10 requisições/hora (quem gastou foi o /download, acima).
+ *
+ * Falhar aqui NÃO interrompe a rodada: marcar "Contrato Assinado" e
+ * avisar o Eduardo importa mais que o arquivo, e a função contract-pdf
+ * busca sozinha no primeiro clique de quem ficou sem.
+ */
+async function guardarPdf(supabase, docUuid, endereco, report) {
+  if (!endereco) return null;
+  try {
+    const arquivo = await fetch(endereco);
+    if (!arquivo.ok) {
+      report.errors.push({ uuid: docUuid, error: "baixar pdf: HTTP " + arquivo.status });
+      return null;
+    }
+    const bytes = new Uint8Array(await arquivo.arrayBuffer());
+    if (bytes.length === 0) {
+      report.errors.push({ uuid: docUuid, error: "baixar pdf: arquivo vazio" });
+      return null;
+    }
+    const caminho = docUuid + ".pdf";
+    const { error } = await supabase.storage
+      .from(PDF_BUCKET)
+      .upload(caminho, bytes, { contentType: "application/pdf", upsert: true });
+    if (error) {
+      report.errors.push({ uuid: docUuid, error: "guardar pdf: " + error.message });
+      return null;
+    }
+    return caminho;
+  } catch (e) {
+    report.errors.push({ uuid: docUuid, error: "guardar pdf: " + String(e?.message ?? e) });
+    return null;
+  }
 }
 
 /** Primeiro valor não vazio entre vários nomes possíveis de campo. */
@@ -888,6 +941,7 @@ Deno.serve(async (req) => {
 
       // ------------------------------------------------------- o PDF
       let pdfUrl = null;
+      let pdfPath = null;
       try {
         const download = await apiCall(
           "/documents/" + encodeURIComponent(doc.uuid) + "/download",
@@ -895,6 +949,9 @@ Deno.serve(async (req) => {
           { document: "true", language: "pt" }
         );
         pdfUrl = pick(download, ["url", "link"]) ?? null;
+        // O endereço está vivo AGORA: guardar o arquivo aqui é o que faz
+        // o botão "Baixar PDF" funcionar daqui pra frente.
+        if (!dryRun) pdfPath = await guardarPdf(supabase, doc.uuid, pdfUrl, report);
       } catch (e) {
         // Sem PDF a baixa acontece igual — o link é conveniência, não requisito.
         if (!e.budgetExhausted) report.errors.push({ uuid: doc.uuid, error: "download: " + String(e.message ?? e) });
@@ -954,7 +1011,10 @@ Deno.serve(async (req) => {
           contract_doc_uuid: doc.uuid,
           contract_issue: issue,
           contract_pdf_url: pdfUrl,
-          contract_pdf_url_at: pdfUrl ? now.toISOString() : null
+          contract_pdf_url_at: pdfUrl ? now.toISOString() : null,
+          // O caminho é o que vale para baixar depois; a url acima vence.
+          contract_pdf_path: pdfPath,
+          contract_pdf_path_at: pdfPath ? now.toISOString() : null
         });
         if (insErr) {
           report.errors.push({ uuid: doc.uuid, error: "insert client: " + insErr.message });
@@ -973,6 +1033,12 @@ Deno.serve(async (req) => {
           contract_pdf_url: pdfUrl,
           contract_pdf_url_at: pdfUrl ? now.toISOString() : null
         };
+        // Só sobrescreve o arquivo guardado quando há arquivo novo: uma
+        // rodada que falhou no download não pode apagar o que já existe.
+        if (pdfPath) {
+          patch.contract_pdf_path = pdfPath;
+          patch.contract_pdf_path_at = now.toISOString();
+        }
         if (!current.email && signerEmail) patch.email = signerEmail;
         if (!current.cpf && signerCpfDigits) patch.cpf = signerCpfDigits;
         if (!normalizePhone(current.phone_digits) && signerEmail) {
@@ -1050,6 +1116,9 @@ Deno.serve(async (req) => {
         matched_client_id: clientId,
         match_method: matchMethod,
         pdf_url: pdfUrl,
+        // Mesmo cuidado do patch da ficha: não apaga caminho já gravado
+        // quando a rodada atual não conseguiu guardar o arquivo.
+        ...(pdfPath ? { pdf_path: pdfPath, pdf_path_at: now.toISOString() } : {}),
         last_seen_at: now.toISOString(),
         raw: doc.raw
       }, { onConflict: "doc_uuid" });
