@@ -42,6 +42,7 @@
 // =====================================================================
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { unzipSync } from "https://esm.sh/fflate@0.8.2";
 
 const API_BASE = "https://secure.d4sign.com.br/api/v1";
 const BUCKET = "contratos";
@@ -64,6 +65,55 @@ const json = (body, status = 200) =>
     status,
     headers: { ...CORS, "content-type": "application/json" }
   });
+
+/**
+ * O D4Sign NÃO devolve um PDF no download — devolve um ZIP.
+ *
+ * Descoberto em 27/11/2026 com o contrato do Jeferson: o arquivo chegava
+ * na pasta de downloads com nome .pdf e o leitor dizia "falha ao carregar
+ * o documento". Os primeiros bytes eram "PK", assinatura de arquivo
+ * compactado. Dentro vêm a pasta "originais/" (o arquivo como foi
+ * enviado, SEM assinatura) e, na raiz, o PDF assinado, com "-D4Sign" no
+ * nome e a página do certificado.
+ *
+ * Por isso a escolha abaixo não é "o primeiro PDF que aparecer": pegar o
+ * de "originais/" entregaria um contrato sem assinatura nenhuma, que é
+ * pior que erro — parece certo e não vale nada.
+ *
+ * Devolve os bytes do PDF, ou null se não houver PDF ali dentro.
+ */
+const ehPdf = (b) => b.length > 4 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46;
+const ehZip = (b) => b.length > 2 && b[0] === 0x50 && b[1] === 0x4b;
+
+function extrairPdf(bytes) {
+  if (ehPdf(bytes)) return bytes;
+  if (!ehZip(bytes)) return null;
+
+  let arquivos = null;
+  try {
+    arquivos = unzipSync(bytes);
+  } catch {
+    return null;
+  }
+
+  const candidatos = Object.keys(arquivos).filter((nome) => nome.toLowerCase().endsWith(".pdf"));
+  if (candidatos.length === 0) return null;
+
+  // Ordem de preferência: fora de "originais/" e com "d4sign" no nome
+  // (o assinado) vem primeiro; o original fica por último, como last
+  // resort — melhor entregar algo que nada.
+  const nota = (nome) => {
+    const n = nome.toLowerCase();
+    const original = n.includes("originais/") || n.includes("originais\\");
+    if (!original && n.includes("d4sign")) return 0;
+    if (!original) return 1;
+    return 2;
+  };
+  candidatos.sort((a, b) => nota(a) - nota(b) || arquivos[b].length - arquivos[a].length);
+
+  const escolhido = arquivos[candidatos[0]];
+  return escolhido && ehPdf(escolhido) ? escolhido : null;
+}
 
 // O arquivo dentro do balde se chama pelo uuid do documento no D4Sign:
 // estável, único, e dá para rastrear o arquivo de volta à origem. Assim
@@ -122,7 +172,7 @@ Deno.serve(async (req) => {
 
     // Caso 1: o arquivo já está guardado. Nem toca no D4Sign.
     if (data.contract_pdf_path) {
-      const assinado = await linkAssinado(supabase, data.contract_pdf_path, nomeDoArquivo(data.name, docUuid ?? ""));
+      const assinado = await servirGuardado(supabase, data.contract_pdf_path, nomeDoArquivo(data.name, docUuid ?? ""));
       if (assinado.ok) return json({ ok: true, url: assinado.url, origem: "guardado" });
       // Arquivo anotado na ficha mas ausente no balde (apagado à mão,
       // por exemplo). Não desiste: limpa a anotação e segue para buscar
@@ -164,7 +214,7 @@ Deno.serve(async (req) => {
   const nomeArquivo = nomeDoArquivo(client?.name ?? docRow?.signer_name ?? "", docUuid);
 
   if (docRow?.pdf_path) {
-    const assinado = await linkAssinado(supabase, docRow.pdf_path, nomeArquivo);
+    const assinado = await servirGuardado(supabase, docRow.pdf_path, nomeArquivo);
     if (assinado.ok) {
       // Aproveita e conserta a ficha, para o próximo clique ser direto.
       if (clientId && !client?.contract_pdf_path) {
@@ -239,6 +289,16 @@ Deno.serve(async (req) => {
     return json({ ok: false, error: "o D4Sign devolveu um arquivo vazio" }, 502);
   }
 
+  // O que veio é um ZIP: guarda só o PDF assinado de dentro dele.
+  const pdf = extrairPdf(bytes);
+  if (!pdf) {
+    return json({
+      ok: false,
+      error: "o D4Sign devolveu um arquivo que não contém PDF assinado (nem PDF, nem pacote com PDF dentro)"
+    }, 502);
+  }
+  bytes = pdf;
+
   // ------------------------------------------------- guardar de verdade
   const caminho = caminhoDoPdf(docUuid);
   const { error: upErr } = await supabase.storage
@@ -281,6 +341,34 @@ Deno.serve(async (req) => {
  * ficar 100% privado e o navegador nunca fala direto com ele — sem
  * policy de Storage para configurar à mão no painel.
  */
+/**
+ * Entrega um arquivo que JÁ está guardado, consertando no caminho se
+ * preciso.
+ *
+ * Por que conferir em vez de assinar direto: os primeiros contratos
+ * guardados (27/11/2026) foram salvos como o D4Sign mandou — ZIP com
+ * nome .pdf. Em vez de pedir uma limpeza manual no balde, o arquivo
+ * errado é aberto e regravado certo na primeira vez que alguém clica.
+ * Custa um download do NOSSO storage, não gasta requisição do D4Sign, e
+ * acontece uma vez só por arquivo.
+ */
+async function servirGuardado(supabase, caminho, nomeArquivo) {
+  const { data, error } = await supabase.storage.from(BUCKET).download(caminho);
+  if (error || !data) return { ok: false, error: error?.message ?? "arquivo não encontrado no balde" };
+
+  const bytes = new Uint8Array(await data.arrayBuffer());
+  if (!ehPdf(bytes)) {
+    const pdf = extrairPdf(bytes);
+    if (!pdf) return { ok: false, error: "o arquivo guardado não é um PDF válido" };
+    const { error: upErr } = await supabase.storage
+      .from(BUCKET)
+      .upload(caminho, pdf, { contentType: "application/pdf", upsert: true });
+    if (upErr) return { ok: false, error: "não consegui regravar o PDF: " + upErr.message };
+  }
+
+  return await linkAssinado(supabase, caminho, nomeArquivo);
+}
+
 async function linkAssinado(supabase, caminho, nomeArquivo) {
   const { data, error } = await supabase.storage
     .from(BUCKET)

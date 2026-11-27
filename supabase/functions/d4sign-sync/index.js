@@ -39,6 +39,7 @@
 // =====================================================================
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { unzipSync } from "https://esm.sh/fflate@0.8.2";
 
 const API_BASE = "https://secure.d4sign.com.br/api/v1";
 
@@ -203,6 +204,50 @@ function parseD4SignDate(value) {
  * avisar o Eduardo importa mais que o arquivo, e a função contract-pdf
  * busca sozinha no primeiro clique de quem ficou sem.
  */
+/**
+ * O D4Sign NÃO devolve um PDF no download — devolve um ZIP, com a pasta
+ * "originais/" (o arquivo SEM assinatura) e, na raiz, o PDF assinado com
+ * "-D4Sign" no nome. Descoberto em 27/11/2026: o contrato do Jeferson
+ * baixou com nome .pdf e não abria, e os primeiros bytes eram "PK".
+ *
+ * Pegar qualquer PDF de dentro não serve: o de "originais/" é o contrato
+ * em branco, que parece certo e não vale nada. Por isso a ordem de
+ * preferência abaixo.
+ *
+ * ⚠️ Esta lógica está DUPLICADA na função contract-pdf — sem a CLI do
+ * Supabase não dá para compartilhar arquivo entre funções. Mudou aqui,
+ * mude lá.
+ */
+const ehPdf = (b) => b.length > 4 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46;
+const ehZip = (b) => b.length > 2 && b[0] === 0x50 && b[1] === 0x4b;
+
+function extrairPdf(bytes) {
+  if (ehPdf(bytes)) return bytes;
+  if (!ehZip(bytes)) return null;
+
+  let arquivos = null;
+  try {
+    arquivos = unzipSync(bytes);
+  } catch {
+    return null;
+  }
+
+  const candidatos = Object.keys(arquivos).filter((nome) => nome.toLowerCase().endsWith(".pdf"));
+  if (candidatos.length === 0) return null;
+
+  const nota = (nome) => {
+    const n = nome.toLowerCase();
+    const original = n.includes("originais/") || n.includes("originais\\");
+    if (!original && n.includes("d4sign")) return 0;
+    if (!original) return 1;
+    return 2;
+  };
+  candidatos.sort((a, b) => nota(a) - nota(b) || arquivos[b].length - arquivos[a].length);
+
+  const escolhido = arquivos[candidatos[0]];
+  return escolhido && ehPdf(escolhido) ? escolhido : null;
+}
+
 async function guardarPdf(supabase, docUuid, endereco, report) {
   if (!endereco) return null;
   try {
@@ -216,10 +261,16 @@ async function guardarPdf(supabase, docUuid, endereco, report) {
       report.errors.push({ uuid: docUuid, error: "baixar pdf: arquivo vazio" });
       return null;
     }
+    // Vem ZIP: guarda só o PDF assinado de dentro.
+    const pdf = extrairPdf(bytes);
+    if (!pdf) {
+      report.errors.push({ uuid: docUuid, error: "baixar pdf: pacote sem PDF assinado dentro" });
+      return null;
+    }
     const caminho = docUuid + ".pdf";
     const { error } = await supabase.storage
       .from(PDF_BUCKET)
-      .upload(caminho, bytes, { contentType: "application/pdf", upsert: true });
+      .upload(caminho, pdf, { contentType: "application/pdf", upsert: true });
     if (error) {
       report.errors.push({ uuid: docUuid, error: "guardar pdf: " + error.message });
       return null;
