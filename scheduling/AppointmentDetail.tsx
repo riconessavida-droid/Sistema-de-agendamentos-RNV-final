@@ -62,6 +62,34 @@ export function AppointmentDetail({
     onClose();
   };
 
+  /**
+   * Copiar o link da videochamada.
+   *
+   * O navegador só libera a área de transferência em página segura
+   * (https), e o sistema roda em https. Mesmo assim o fallback existe:
+   * se a permissão for negada, seleciona o texto num campo escondido e
+   * copia pelo caminho antigo, em vez de o botão não fazer nada e o
+   * Eduardo achar que copiou.
+   */
+  const [linkCopiado, setLinkCopiado] = useState(false);
+
+  const copiarLink = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+    } catch {
+      const campo = document.createElement('textarea');
+      campo.value = url;
+      campo.style.position = 'fixed';
+      campo.style.opacity = '0';
+      document.body.appendChild(campo);
+      campo.select();
+      try { document.execCommand('copy'); } catch { /* sem jeito: o link fica visível na tela para copiar à mão */ }
+      document.body.removeChild(campo);
+    }
+    setLinkCopiado(true);
+    setTimeout(() => setLinkCopiado(false), 2000);
+  };
+
   const startsAt = new Date(appointment.startsAt);
   const history = recentMeetings(client);
   const phone = formatPhone(appointment.attendeePhone ?? client?.phoneDigits ?? null);
@@ -117,6 +145,31 @@ export function AppointmentDetail({
             <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-slate-500 text-sm">
               <Video className="w-4 h-4 shrink-0" />
               Sem link de videochamada ainda.
+            </div>
+          )}
+
+          {/*
+            O link escrito, para copiar e mandar no WhatsApp.
+
+            O botão verde acima ABRE a chamada, que não é o que o Eduardo
+            precisa na hora de avisar o cliente: quase ninguém entra pelo
+            e-mail, todo mundo espera o link chegar na mão. Sem isto ele
+            tinha que abrir a videochamada, procurar o link lá dentro e
+            copiar de lá, toda vez.
+          */}
+          {appointment.meetUrl && (
+            <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200">
+              <span className="flex-1 min-w-0 truncate text-xs text-slate-500 font-mono" title={appointment.meetUrl}>
+                {appointment.meetUrl.replace(/^https?:\/\//, '')}
+              </span>
+              <button
+                onClick={() => copiarLink(appointment.meetUrl!)}
+                className={`shrink-0 px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-widest transition-colors ${
+                  linkCopiado ? 'bg-emerald-100 text-emerald-700' : 'bg-white border border-slate-300 text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                {linkCopiado ? 'Copiado ✓' : 'Copiar'}
+              </button>
             </div>
           )}
 

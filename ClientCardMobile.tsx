@@ -49,6 +49,8 @@ interface ClientCardMobileProps {
    */
   onDownloadContract: (client: Client) => void;
   downloadingContract?: boolean;
+  /** Dia combinado de pagamento; undefined apaga a anotação. */
+  onPaymentDayChange: (client: Client, day: number | undefined) => void;
   onExtraMeetings: (id: string, delta: number) => void;
   onMeetingChange: (
     clientId: string,
@@ -60,7 +62,7 @@ interface ClientCardMobileProps {
 export function ClientCardMobile({
   client, cycle, inactive, orange, statusOptions, meetingLabels,
   getMonthLabel, onEdit, onDelete, onToggleContract, onDownloadContract,
-  downloadingContract = false, onExtraMeetings, onMeetingChange
+  downloadingContract = false, onPaymentDayChange, onExtraMeetings, onMeetingChange
 }: ClientCardMobileProps) {
   const tomCabecalho = orange
     ? 'bg-orange-500 text-white'
@@ -127,6 +129,29 @@ export function ClientCardMobile({
                   <Download className="w-2.5 h-2.5" />
                   {downloadingContract ? 'Baixando' : 'PDF'}
                 </button>
+              )}
+
+              {/* Dia de pagamento combinado — mesma regra do computador: só no laranja. */}
+              {orange && (
+                <span className="inline-flex items-center gap-1 bg-white/20 rounded-full pl-2 pr-1 py-0.5">
+                  <span className="text-[8px] font-black uppercase tracking-wider text-white/80">Paga dia</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={31}
+                    inputMode="numeric"
+                    value={client.paymentDay ?? ''}
+                    placeholder="--"
+                    onChange={e => {
+                      const bruto = e.target.value.trim();
+                      if (bruto === '') { onPaymentDayChange(client, undefined); return; }
+                      const dia = Number(bruto);
+                      if (!Number.isInteger(dia) || dia < 1 || dia > 31) return;
+                      onPaymentDayChange(client, dia);
+                    }}
+                    className="w-10 bg-white/90 text-slate-800 text-[11px] font-black text-center rounded-full py-0.5 outline-none"
+                  />
+                </span>
               )}
             </div>
 
@@ -237,16 +262,18 @@ export function ClientCardMobile({
                   ))}
                 </select>
 
+                {/* Mesma regra do computador: quem já agendou conta como avisado. */}
                 <button
                   onClick={() => onMeetingChange(client.id, monthKey, { notified: !s?.notified })}
+                  title={s?.customDate != null ? 'Já agendou — não precisa avisar' : undefined}
                   className={`px-3 rounded-lg text-[10px] font-black flex items-center gap-1 transition-all ${
-                    s?.notified
+                    s?.notified || s?.customDate != null
                       ? 'bg-blue-500 text-white'
                       : 'bg-slate-50 text-slate-400 border border-slate-200'
                   }`}
                 >
                   <Bell className="w-3.5 h-3.5" />
-                  {s?.notified ? '✓' : 'Avisar'}
+                  {s?.notified || s?.customDate != null ? '✓' : 'Avisar'}
                 </button>
               </div>
             </div>

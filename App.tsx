@@ -61,7 +61,8 @@ const dbToClient = (row: DbClientRow): Client => ({
   contractGrossValue: (row as any).contract_gross_value ?? undefined,
   contractMachineRate: (row as any).contract_machine_rate ?? undefined,
   contractValue: (row as any).contract_value ?? undefined,
-  billingMonthOverride: (row as any).billing_month_override ?? undefined
+  billingMonthOverride: (row as any).billing_month_override ?? undefined,
+  paymentDay: (row as any).payment_day ?? undefined
 });
 
 const clientToDb = (client: Client) => ({
@@ -78,8 +79,19 @@ const clientToDb = (client: Client) => ({
   contract_signed: client.contractSigned ?? false,
   contract_gross_value: client.contractGrossValue ?? null,
   contract_machine_rate: client.contractMachineRate ?? null,
-  contract_value: client.contractValue ?? null
+  contract_value: client.contractValue ?? null,
+  payment_day: client.paymentDay ?? null
 });
+
+/**
+ * Identidade de um grupo de duplicados: os ids ordenados e unidos.
+ *
+ * Ordenados porque a ordem em que os clientes aparecem na tela pode
+ * mudar entre uma sessão e outra, e o mesmo grupo precisa gerar sempre a
+ * mesma chave — senão "já conferi isso" não cola em nada.
+ */
+const chaveDoGrupo = (grupo: Array<{ id: string }>): string =>
+  grupo.map(c => c.id).sort().join('|');
 
 const dbToBooking = (row: any): EagendaBooking => ({
   appointmentKey: row.appointment_key,
@@ -191,6 +203,15 @@ const [billingPaymentStatus, setBillingPaymentStatus] = useState<Record<string, 
    * porque a partir do primeiro clique o estado deixa de ser null.
    */
   const [billingMonthIndex, setBillingMonthIndex] = useState<number | null>(null);
+  /**
+   * Primeira coluna visível do Faturamento no computador.
+   *
+   * null = "onde o sistema achar que é hoje", que é o mês corrente. É
+   * null de propósito em vez de um número fixo: assim, quando virar o
+   * ano, a tela abre em janeiro sozinha, sem ninguém lembrar de mexer.
+   * Só vira número quando o Eduardo anda com as setas.
+   */
+  const [billingWindowStart, setBillingWindowStart] = useState<number | null>(null);
   const [historySearch, setHistorySearch] = useState('');
   const [boardBookings, setBoardBookings] = useState<EagendaBooking[]>([]);
   const [loadingBoard, setLoadingBoard] = useState(false);
@@ -367,6 +388,31 @@ const [billingPaymentStatus, setBillingPaymentStatus] = useState<Record<string, 
   };
 
   useEffect(() => { loadReminderState(); }, [currentUser]);
+
+  /**
+   * Grupos de duplicados que já foram conferidos e NÃO são duplicados.
+   *
+   * A tela só sabia apagar, e boa parte do que ela acusa é legítimo: a
+   * mesma cliente que fez dois contratos seguidos, três pessoas com o
+   * mesmo primeiro nome. Sem um "conferi, está certo", a lista nunca
+   * esvaziava e o único botão à mão era o que apaga cliente de verdade.
+   */
+  const [duplicateDismissals, setDuplicateDismissals] = useState<Set<string>>(new Set());
+
+  const loadDuplicateDismissals = async () => {
+    if (!currentUser) return;
+    const { data, error } = await supabase.from('duplicate_dismissals').select('chave');
+    if (error) {
+      // Leitura que falha não pode virar "nada foi conferido": isso
+      // ressuscitaria todos os grupos já resolvidos de uma vez. Mantém o
+      // que já está em memória e registra.
+      console.error('Erro ao ler duplicate_dismissals:', error);
+      return;
+    }
+    setDuplicateDismissals(new Set((data ?? []).map((r: any) => r.chave)));
+  };
+
+  useEffect(() => { loadDuplicateDismissals(); }, [currentUser]);
 
   // Enquanto a assistente está conferindo, a tela se atualiza sozinha —
   // o disparo das 10h aparece sem ela precisar recarregar a página.
@@ -826,6 +872,74 @@ const addClient = async (data: Omit<Client, 'id' | 'statusByMonth' | 'groupColor
     }
   };
 
+  /**
+   * "São clientes diferentes": tira o grupo da lista para sempre.
+   *
+   * Grava antes de mexer na tela, ao contrário do resto do sistema, que
+   * é otimista. Aqui o custo de mentir é alto: sumir da lista sem ter
+   * gravado faria o Eduardo acreditar que conferiu aquele grupo, e ele
+   * voltaria na próxima abertura sem explicação.
+   */
+  const marcarComoNaoDuplicado = async (grupo: Client[]) => {
+    const chave = chaveDoGrupo(grupo);
+    const nomes = grupo.map(c => c.name).join(', ');
+    if (!window.confirm(
+      `Marcar como clientes DIFERENTES?\n\n${nomes}\n\n` +
+      'Nada é apagado. Este grupo só deixa de aparecer na lista de duplicados.\n\n' +
+      'Se um novo registro parecido aparecer depois, o aviso volta.'
+    )) return;
+
+    const { error } = await supabase.from('duplicate_dismissals').upsert({
+      chave,
+      client_ids: grupo.map(c => c.id),
+      marcado_por: currentUser?.email ?? null
+    }, { onConflict: 'chave' });
+
+    if (error) {
+      alert(`Não consegui gravar essa marcação: ${error.message}`);
+      return;
+    }
+    setDuplicateDismissals(prev => new Set(prev).add(chave));
+  };
+
+  /**
+   * Apagar um registro da tela de duplicados, dizendo o que se perde.
+   *
+   * O aviso genérico ("excluir este cliente permanentemente") não dizia
+   * o que ia junto, então o botão ficou anos sem ser usado por medo
+   * justificado. Aqui o Eduardo lê o que está prestes a sumir antes de
+   * confirmar.
+   */
+  const deleteClientDuplicado = async (client: Client) => {
+    const feitas = Object.values(client.statusByMonth)
+      .filter((s: any) => s?.status === MeetingStatus.DONE).length;
+    const comData = Object.values(client.statusByMonth)
+      .filter((s: any) => s?.customDate != null).length;
+
+    const perdas = [
+      `· ${feitas} reunião(ões) marcada(s) como realizada(s)`,
+      `· ${comData} mês(es) com data agendada`,
+      client.contractSigned ? '· o contrato assinado e o PDF ligado a esta ficha' : null,
+      client.paymentDay ? `· a anotação de pagamento (dia ${client.paymentDay})` : null
+    ].filter(Boolean).join('\n');
+
+    if (!window.confirm(
+      `APAGAR a ficha de ${client.name}?\n\n` +
+      `Telefone: ${client.phoneDigits || '—'}\nInício: ${getMonthLabel(client.startMonthYear)}\n\n` +
+      `Isto apaga junto:\n${perdas}\n\n` +
+      'Não dá para desfazer. Se a dúvida for "são a mesma pessoa?", ' +
+      'use o botão "São clientes diferentes" em vez deste.'
+    )) return;
+
+    const before = clients;
+    setClients(prev => prev.filter(c => c.id !== client.id));
+    const { error } = await supabase.from('clients').delete().eq('id', client.id);
+    if (error) {
+      setClients(before);
+      alert(`Erro ao excluir cliente no Supabase: ${error.message}`);
+    }
+  };
+
   const handleEditClick = (client: Client) => {
     setEditingClient(client);
     setIsFormOpen(true);
@@ -1055,8 +1169,21 @@ const addClient = async (data: Omit<Client, 'id' | 'statusByMonth' | 'groupColor
       .filter(([, v]) => v.length > 1)
       .filter(([, v]) => !v.every(c => phoneIds.has(c.id))) // já coberto por telefone
       .map(([key, cs]) => ({ key, reason: 'name' as const, clients: cs }));
-    return { phoneGroups, nameGroups, total: phoneGroups.length + nameGroups.length };
-  }, [clients]);
+
+    // Tira da lista o que o Eduardo já conferiu. A chave é o CONJUNTO de
+    // registros (ver chaveDoGrupo): se amanhã entrar um terceiro registro
+    // naquele telefone, o conjunto muda e o aviso volta — em vez de o
+    // telefone ficar marcado como resolvido para sempre.
+    const conferido = (cs: Client[]) => duplicateDismissals.has(chaveDoGrupo(cs));
+    const phoneRestantes = phoneGroups.filter(g => !conferido(g.clients));
+    const nameRestantes = nameGroups.filter(g => !conferido(g.clients));
+
+    return {
+      phoneGroups: phoneRestantes,
+      nameGroups: nameRestantes,
+      total: phoneRestantes.length + nameRestantes.length
+    };
+  }, [clients, duplicateDismissals]);
 
   // Candidatos = agendamentos que alimentam o seletor manual de cada cliente
   // "sem agendamento". Inclui: (a) os que não casaram (PENDING) e (b) os que
@@ -1734,6 +1861,7 @@ const billingData = useMemo(() => {
                     onToggleContract={c => updateClient(c.id, { contractSigned: !c.contractSigned })}
                     onDownloadContract={handleDownloadContract}
                     downloadingContract={contratoBaixando === client.id}
+                    onPaymentDayChange={(c, day) => updateClient(c.id, { paymentDay: day })}
                     onExtraMeetings={updateExtraMeetings}
                     onMeetingChange={updateMeetingData}
                   />
@@ -1848,6 +1976,46 @@ const billingData = useMemo(() => {
                                     )}
                                   </button>
                                 )}
+                                {/*
+                                  DIA DE PAGAMENTO COMBINADO — só no laranja.
+
+                                  O laranja é o mês em que aquele cliente
+                                  paga, e é na conversa desse mês que ele diz
+                                  "meu cartão vira dia 15". Esse acerto não
+                                  tinha onde morar e virava papel ou memória.
+
+                                  É anotação, não conta: o Faturamento segue
+                                  calculando a data provável por conta
+                                  própria. Os dois números podem divergir, e
+                                  tudo bem — um é projeção, o outro é o que
+                                  foi combinado.
+                                */}
+                                {orange && (
+                                  <div className="mt-1 inline-flex items-center gap-1.5 bg-white/20 rounded-full pl-2 pr-1 py-0.5">
+                                    <span className="text-[8px] font-black uppercase tracking-wider text-white/80">Paga dia</span>
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={31}
+                                      inputMode="numeric"
+                                      value={client.paymentDay ?? ''}
+                                      placeholder="--"
+                                      onClick={e => e.stopPropagation()}
+                                      onChange={e => {
+                                        const bruto = e.target.value.trim();
+                                        if (bruto === '') { updateClient(client.id, { paymentDay: undefined }); return; }
+                                        const dia = Number(bruto);
+                                        // Fora de 1–31 é digitação errada: ignora em vez de gravar
+                                        // número impossível e deixar o banco recusar depois.
+                                        if (!Number.isInteger(dia) || dia < 1 || dia > 31) return;
+                                        updateClient(client.id, { paymentDay: dia });
+                                      }}
+                                      className="w-9 bg-white/90 text-slate-800 text-[10px] font-black text-center rounded-full py-0.5 outline-none focus:ring-2 focus:ring-white"
+                                      title="Dia combinado com o cliente para o pagamento (só anotação)"
+                                    />
+                                  </div>
+                                )}
+
                                 {/* Preencheu errado: mostra o motivo pra assistente saber o que cobrar */}
                                 {client.contractIssue && (
                                   <p className={`text-[9px] font-black mt-0.5 leading-tight ${orange ? 'text-white' : 'text-red-600'}`}>
@@ -1943,14 +2111,38 @@ const billingData = useMemo(() => {
                                         <option key={o.value} value={o.value}>{o.label}</option>
                                       ))}
                                     </select>
-                                    <button
-                                      onClick={() => updateMeetingData(client.id, m, { notified: !s?.notified })}
-                                      className={`w-full text-[8px] font-black py-1 rounded flex items-center justify-center gap-1 transition-all ${s?.notified ? 'bg-blue-500 text-white' : 'bg-slate-50 text-slate-400 hover:bg-blue-50 hover:text-blue-500 border border-slate-200'}`}
-                                      title={s?.notified ? 'Cliente avisado ✓ (clique para desfazer)' : 'Marcar como avisado'}
-                                    >
-                                      <Bell className="w-3 h-3" />
-                                      {s?.notified ? 'Avisado ✓' : 'Avisar'}
-                                    </button>
+                                    {/*
+                                      Quem JÁ AGENDOU conta como avisado.
+
+                                      Não há o que cobrar de quem já marcou a
+                                      reunião — o aviso existe para fazer o
+                                      cliente agendar. Antes o botão só olhava
+                                      a marcação manual, então cliente que
+                                      agendou sozinho pelo link continuava
+                                      aparecendo como "Avisar", e a lista
+                                      pedia trabalho que não existia.
+
+                                      É LEITURA, não gravação: nada é escrito
+                                      no banco por causa disso. Se a reunião
+                                      for cancelada e a data sumir, o botão
+                                      volta a pedir aviso sozinho.
+                                    */}
+                                    {(() => {
+                                      const agendou = s?.customDate != null;
+                                      const avisado = s?.notified === true || agendou;
+                                      return (
+                                        <button
+                                          onClick={() => updateMeetingData(client.id, m, { notified: !s?.notified })}
+                                          className={`w-full text-[8px] font-black py-1 rounded flex items-center justify-center gap-1 transition-all ${avisado ? 'bg-blue-500 text-white' : 'bg-slate-50 text-slate-400 hover:bg-blue-50 hover:text-blue-500 border border-slate-200'}`}
+                                          title={agendou
+                                            ? 'Já agendou — não precisa avisar'
+                                            : avisado ? 'Cliente avisado ✓ (clique para desfazer)' : 'Marcar como avisado'}
+                                        >
+                                          <Bell className="w-3 h-3" />
+                                          {avisado ? 'Avisado ✓' : 'Avisar'}
+                                        </button>
+                                      );
+                                    })()}
                                   </div>
                                 )}
                               </td>
@@ -2748,6 +2940,35 @@ const billingData = useMemo(() => {
           const mesEmFoco = billingMonthIndex
             ?? (indiceHoje >= 0 ? indiceHoje : Math.max(0, billingData.months.length - 1));
           const ultimo = billingData.months.length - 1;
+
+          /**
+           * A JANELA DO COMPUTADOR — 12 meses a partir do mês atual.
+           *
+           * Antes a grade desenhava TODOS os meses lado a lado, do mais
+           * antigo com cobrança (janeiro/26) até um ano à frente. Para
+           * chegar no mês de hoje era meia tela de rolagem horizontal
+           * toda vez que a aba abria.
+           *
+           * O começo não é fixo: é o índice do mês corrente, calculado a
+           * cada abertura. Quando virar janeiro, a tela abre em janeiro
+           * sem ninguém mexer em nada — que é o que importa daqui a duas
+           * semanas.
+           *
+           * Se o faturamento tiver menos de 12 meses de vida, encosta no
+           * começo em vez de deixar coluna vazia à direita.
+           */
+          const MESES_NA_JANELA = 12;
+          const ultimoComeco = Math.max(0, billingData.months.length - MESES_NA_JANELA);
+          const comecoPadrao = Math.min(indiceHoje >= 0 ? indiceHoje : 0, ultimoComeco);
+          const janelaInicio = Math.max(0, Math.min(billingWindowStart ?? comecoPadrao, ultimoComeco));
+          const janelaFim = Math.min(janelaInicio + MESES_NA_JANELA, billingData.months.length);
+          const andarJanela = (passo: number) => setBillingWindowStart(
+            Math.max(0, Math.min(janelaInicio + passo, ultimoComeco))
+          );
+          const rotuloJanela = billingData.months.length
+            ? `${getMonthLabel(billingData.months[janelaInicio] ?? '')} — ${getMonthLabel(billingData.months[janelaFim - 1] ?? '')}`
+            : '';
+
           return (
         <>
         {/* Setas de mes — so no celular. */}
@@ -2771,11 +2992,68 @@ const billingData = useMemo(() => {
           </button>
         </div>
 
+        {/* Setas de ano/mês — só no computador. */}
+        <div className="hidden lg:flex items-center justify-between px-6 py-3 border-b bg-slate-50">
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => andarJanela(-12)}
+              disabled={janelaInicio === 0}
+              className="px-3 py-2 rounded-lg bg-white border text-slate-600 text-xs font-black disabled:opacity-30 hover:bg-slate-100 transition-colors"
+              title="Voltar um ano"
+            >
+              &laquo; Ano
+            </button>
+            <button
+              onClick={() => andarJanela(-1)}
+              disabled={janelaInicio === 0}
+              className="px-3 py-2 rounded-lg bg-white border text-slate-600 text-xs font-black disabled:opacity-30 hover:bg-slate-100 transition-colors"
+              title="Voltar um mês"
+            >
+              &lsaquo; Mês
+            </button>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <span className="text-xs font-black uppercase tracking-widest text-slate-600">{rotuloJanela}</span>
+            {/* Só aparece quando saiu do lugar — senão é botão que não faz nada. */}
+            {billingWindowStart !== null && billingWindowStart !== comecoPadrao && (
+              <button
+                onClick={() => setBillingWindowStart(null)}
+                className="px-3 py-1.5 rounded-lg bg-yellow-50 text-yellow-700 text-[10px] font-black uppercase tracking-widest hover:bg-yellow-100 transition-colors"
+                title="Voltar para o mês atual"
+              >
+                Hoje
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => andarJanela(1)}
+              disabled={janelaInicio >= ultimoComeco}
+              className="px-3 py-2 rounded-lg bg-white border text-slate-600 text-xs font-black disabled:opacity-30 hover:bg-slate-100 transition-colors"
+              title="Avançar um mês"
+            >
+              Mês &rsaquo;
+            </button>
+            <button
+              onClick={() => andarJanela(12)}
+              disabled={janelaInicio >= ultimoComeco}
+              className="px-3 py-2 rounded-lg bg-white border text-slate-600 text-xs font-black disabled:opacity-30 hover:bg-slate-100 transition-colors"
+              title="Avançar um ano"
+            >
+              Ano &raquo;
+            </button>
+          </div>
+        </div>
+
         <div className="flex flex-col lg:inline-flex lg:flex-row gap-4 p-4 lg:p-6 min-w-full">
-          
+
           {billingData.months.map((month, monthIdx) => {
             // No celular, so o mes escolhido nas setas acima.
             const escondidoNoCelular = monthIdx !== mesEmFoco;
+            // No computador, so os 12 meses da janela.
+            const foraDaJanela = monthIdx < janelaInicio || monthIdx >= janelaFim;
             const clientsThisMonth = billingData.billingByMonth[month] || [];
             const total = billingData.totals[month] || 0;
             // meio-dia local evita voltar para o mês anterior no fuso do Brasil (UTC-3)
@@ -2784,7 +3062,7 @@ const billingData = useMemo(() => {
             return (
               <div
                 key={month}
-                className={`flex flex-col gap-1.5 lg:gap-2 w-full lg:w-auto lg:min-w-[220px] rounded-xl transition-all ${escondidoNoCelular ? 'hidden lg:flex' : ''} ${dragOverMonth === month && draggingClientId ? 'ring-2 ring-yellow-400 bg-yellow-50/30' : ''}`}
+                className={`flex-col gap-1.5 lg:gap-2 w-full lg:w-auto lg:min-w-[220px] rounded-xl transition-all ${escondidoNoCelular ? 'hidden' : 'flex'} ${foraDaJanela ? 'lg:hidden' : 'lg:flex'} ${dragOverMonth === month && draggingClientId ? 'ring-2 ring-yellow-400 bg-yellow-50/30' : ''}`}
                 onDragOver={(e) => { e.preventDefault(); setDragOverMonth(month); }}
                 onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOverMonth(null); }}
                 onDrop={async (e) => {
@@ -3607,7 +3885,10 @@ const billingData = useMemo(() => {
               </h2>
               <p className="text-sm text-slate-500 mt-1">
                 Clientes com o mesmo telefone (duplicata quase certa) ou mesmo nome (confira).
-                Apague o registro errado — mantenha o que tem as reuniões corretas.
+                São <b>dois caminhos</b>: se for a mesma pessoa cadastrada duas vezes, apague o
+                registro errado e mantenha o que tem as reuniões certas. Se forem pessoas
+                diferentes — ou a mesma cliente que fez <b>dois contratos</b> —, clique em
+                <b> “São clientes diferentes”</b>: nada é apagado e o grupo some da lista.
               </p>
             </div>
 
@@ -3620,10 +3901,25 @@ const billingData = useMemo(() => {
               <div className="space-y-6">
                 {[...duplicateGroups.phoneGroups, ...duplicateGroups.nameGroups].map((group, gi) => (
                   <div key={`${group.reason}-${gi}`} className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-                    <div className={`px-4 py-2 text-[11px] font-black uppercase tracking-widest flex items-center gap-2 ${group.reason === 'phone' ? 'bg-red-50 text-red-600' : 'bg-amber-50 text-amber-600'}`}>
-                      {group.reason === 'phone'
-                        ? <>📞 Mesmo telefone · {group.clients.length} registros</>
-                        : <>🔤 Mesmo nome (conferir) · {group.clients.length} registros</>}
+                    <div className={`px-4 py-2 text-[11px] font-black uppercase tracking-widest flex items-center justify-between gap-2 ${group.reason === 'phone' ? 'bg-red-50 text-red-600' : 'bg-amber-50 text-amber-600'}`}>
+                      <span className="flex items-center gap-2">
+                        {group.reason === 'phone'
+                          ? <>📞 Mesmo telefone · {group.clients.length} registros</>
+                          : <>🔤 Mesmo nome (conferir) · {group.clients.length} registros</>}
+                      </span>
+                      {/*
+                        A saída para quem NÃO é duplicado. Sem ela o único
+                        botão da tela era o que apaga, e metade desta lista
+                        é gente legítima: cliente que fez dois contratos,
+                        homônimos. Nada é apagado aqui.
+                      */}
+                      <button
+                        onClick={() => marcarComoNaoDuplicado(group.clients)}
+                        className="shrink-0 px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-600 text-[10px] font-black uppercase tracking-widest hover:bg-green-50 hover:text-green-700 hover:border-green-300 transition-colors"
+                        title="Conferi: são pessoas (ou contratos) diferentes. Tira da lista sem apagar nada."
+                      >
+                        ✓ São clientes diferentes
+                      </button>
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-slate-100">
                       {group.clients.map(c => {
@@ -3638,9 +3934,9 @@ const billingData = useMemo(() => {
                                 <p className="text-xs text-slate-400">{c.phoneDigits}</p>
                               </div>
                               <button
-                                onClick={() => deleteClient(c.id)}
+                                onClick={() => deleteClientDuplicado(c)}
                                 className="p-2 rounded-lg bg-red-50 text-red-500 hover:bg-red-500 hover:text-white transition-colors shrink-0"
-                                title="Excluir este registro"
+                                title="Apagar este registro (mostra antes o que se perde)"
                               >
                                 <Trash2 className="w-4 h-4" />
                               </button>

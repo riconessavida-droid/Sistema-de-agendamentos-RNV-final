@@ -46,6 +46,12 @@ export interface Client {
   contractGrossValue?: number; // valor bruto fixado na época do contrato
   contractMachineRate?: number; // taxa fixada na época do contrato
   billingMonthOverride?: string; // mês (YYYY-MM) definido manualmente no faturamento (drag-and-drop)
+  /**
+   * Dia combinado com o cliente para o pagamento (1 a 31), anotado à mão
+   * no card laranja. É lembrete do que foi acertado na conversa — o
+   * Faturamento segue calculando a data provável dele por conta própria.
+   */
+  paymentDay?: number;
 }
 
 export interface Reminder {
