@@ -929,9 +929,23 @@ Deno.serve(async (req: Request) => {
      * fazia a frase aparecer partida em dois lugares. O recado inteiro
      * fica no corpo, como uma mensagem que alguém mandaria.
      */
+    /**
+     * Quando NÃO se achou a ficha, o aviso precisa pedir ação.
+     *
+     * O sistema se recusa a adivinhar de quem é o agendamento quando o
+     * telefone não bate com nenhum cadastro, ou quando dois clientes
+     * ativos têm o mesmo primeiro e segundo nome. Essa recusa está certa
+     * — chutar erraria a ficha um dia. O que estava errado era o
+     * silêncio: a reunião era criada, o Meet saía, o cliente recebia a
+     * confirmação, o push dizia "fulana marcou" e a planilha não recebia
+     * data nenhuma. Tudo parecia ter dado certo, e o cliente continuava
+     * sendo cobrado para agendar o que já tinha agendado.
+     */
     await pushAviso(
       "RNV Consultoria",
-      `${name || "Um cliente"} acabou de marcar uma reunião para ${meetingLabel(startsAt)}.`,
+      clientId
+        ? `${name || "Um cliente"} acabou de marcar uma reunião para ${meetingLabel(startsAt)}.`
+        : `${name || "Alguém"} marcou para ${meetingLabel(startsAt)}, mas não achei a ficha. Abra a Conciliação para ligar o agendamento ao cliente.`,
       "/"
     );
 

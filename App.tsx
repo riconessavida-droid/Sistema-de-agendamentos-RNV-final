@@ -1149,6 +1149,33 @@ const addClient = async (data: Omit<Client, 'id' | 'statusByMonth' | 'groupColor
     return { done, total: activeClients.length, pending: Math.max(0, activeClients.length - done) };
   }, [activeClients, boardBookings, ownAppointments]);
 
+  /**
+   * AGENDAMENTOS SEM FICHA — o contador que vive zerado.
+   *
+   * O badge de "pendentes" acima conta clientes ativos que ainda não
+   * conciliaram, e isso inclui todo mundo que simplesmente ainda não
+   * marcou reunião: é um número grande o tempo todo, e número que vive
+   * grande ninguém olha. Quando um agendamento REAL entrava sem achar a
+   * ficha, ele se escondia dentro desse número.
+   *
+   * Este conta outra coisa: reunião FUTURA que existe e não está ligada a
+   * cliente nenhum — nem do nosso link, nem do eAgenda. O normal dele é
+   * zero. Se acendeu, alguém agendou e a planilha não ficou sabendo, que
+   * é exatamente o caso em que o cliente é cobrado depois de já ter
+   * agendado.
+   */
+  const agendamentosSemFicha = useMemo(() => {
+    const agora = new Date().toISOString();
+    const doNosso = ownAppointments.filter(a => !a.clientId && a.startsAt >= agora);
+    const doEagenda = boardBookings.filter(
+      b => !b.matchedClientId
+        && b.conciliationStatus === 'PENDING'
+        && b.startDateTime >= agora
+        && b.eventStatus !== 'CANCELED'
+    );
+    return doNosso.length + doEagenda.length;
+  }, [ownAppointments, boardBookings]);
+
   // Detecta clientes duplicados: mesmo telefone (quase certo) ou mesmo 1º+2º nome
   // (conferir). Agrupa para o admin apagar o registro errado.
   const duplicateGroups = useMemo(() => {
@@ -1727,7 +1754,19 @@ const billingData = useMemo(() => {
           <button onClick={() => setActiveTab('history')} className={`py-4 text-xs font-black uppercase tracking-widest border-b-2 transition-all ${activeTab === 'history' ? 'border-yellow-500 text-yellow-600' : 'border-transparent text-slate-400'}`}>Histórico</button>
           <button onClick={() => setActiveTab('conciliation')} className={`relative py-4 text-xs font-black uppercase tracking-widest border-b-2 transition-all ${activeTab === 'conciliation' ? 'border-yellow-500 text-yellow-600' : 'border-transparent text-slate-400'}`}>
             Conciliação
-            {conciliationStats.pending > 0 && (
+            {/*
+              Vermelho quando existe agendamento futuro sem ficha — esse
+              número normalmente é zero e pede ação. Amarelo é o de
+              sempre: clientes que ainda não agendaram, que é rotina.
+            */}
+            {agendamentosSemFicha > 0 ? (
+              <span
+                className="absolute -top-0.5 -right-3 min-w-[18px] h-[18px] px-1 flex items-center justify-center rounded-full bg-red-500 text-white text-[10px] font-bold animate-pulse"
+                title={`${agendamentosSemFicha} agendamento(s) futuro(s) sem ficha de cliente — a data não entrou na planilha`}
+              >
+                {agendamentosSemFicha}
+              </span>
+            ) : conciliationStats.pending > 0 && (
               <span className="absolute -top-0.5 -right-3 min-w-[18px] h-[18px] px-1 flex items-center justify-center rounded-full bg-yellow-500 text-white text-[10px] font-bold">
                 {conciliationStats.pending}
               </span>
@@ -3620,6 +3659,18 @@ const billingData = useMemo(() => {
                 <span className="px-3 py-1 rounded-full bg-green-100 text-green-700 font-bold">{conciliationStats.done} conciliados</span>
                 <span className="px-3 py-1 rounded-full bg-yellow-100 text-yellow-700 font-bold">{conciliationStats.pending} sem agendamento</span>
                 <span className="px-3 py-1 rounded-full bg-slate-100 text-slate-600 font-semibold">{conciliationStats.total} ativos</span>
+                {/*
+                  Só aparece quando há o que resolver. Chip que vive na
+                  tela com zero vira paisagem; este acende e some.
+                */}
+                {agendamentosSemFicha > 0 && (
+                  <span
+                    className="px-3 py-1 rounded-full bg-red-100 text-red-700 font-bold"
+                    title="Reunião futura marcada que não está ligada a nenhuma ficha — a data não entrou na planilha e o cliente continua sendo cobrado"
+                  >
+                    ⚠ {agendamentosSemFicha} agendamento(s) sem ficha
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-2">
                 <div className="flex rounded-lg border border-slate-200 overflow-hidden text-xs font-semibold">

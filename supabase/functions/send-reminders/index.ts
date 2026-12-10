@@ -142,13 +142,60 @@ Deno.serve(async (req: Request) => {
   // agendado. Na virada de mês isso aconteceria toda hora.
   const { data: futuros } = await supabase
     .from("appointments")
-    .select("client_id")
+    .select("client_id, attendee_phone, attendee_email")
     .eq("status", "CONFIRMED")
     .gte("starts_at", new Date().toISOString());
 
   const jaAgendou = new Set(
     (futuros ?? []).map((a: any) => a.client_id).filter(Boolean),
   );
+
+  /**
+   * REDE DE SEGURANÇA: agendamento que existe mas ficou SEM FICHA.
+   *
+   * O conjunto acima só enxerga quem tem client_id. Quando o sistema não
+   * consegue dizer de quem é o agendamento — telefone diferente do
+   * cadastrado, dois clientes ativos com o mesmo primeiro e segundo nome
+   * —, ele cria a reunião com a ficha em branco de propósito, para não
+   * chutar. O efeito colateral caía justamente em cima do cliente: ele
+   * agendava e continuava sendo cobrado para agendar.
+   *
+   * Aqui a comparação é por telefone e e-mail, normalizados dos dois
+   * lados. O telefone precisa disso porque ele é gravado em dois
+   * formatos: digitado pelo cliente vem só dígitos, vindo da ficha vem
+   * "(31) 99931-0026".
+   *
+   * Isto NÃO conserta o vínculo — conserto de vínculo é na Conciliação,
+   * com um clique, e é lá que a decisão deve ser tomada por gente. Aqui
+   * só se evita a cobrança errada enquanto ninguém conciliou.
+   */
+  const soDigitos = (v: string | null | undefined): string => (v ?? "").replace(/\D/g, "");
+  const normalizePhone = (v: string | null | undefined): string => {
+    let d = soDigitos(v);
+    if (d.length > 11 && d.startsWith("55")) d = d.slice(2);
+    // Celular antigo gravado sem o 9 (10 dígitos) não bate com o novo (11).
+    // Comparar pelos 8 últimos resolve isso sem abrir mão do DDD, que
+    // continua conferido logo abaixo.
+    return d.length >= 10 ? d.slice(-11) : "";
+  };
+  const chaveTelefone = (v: string | null | undefined): string => {
+    const d = normalizePhone(v);
+    if (!d) return "";
+    // DDD + os 8 dígitos finais: imune ao nono dígito faltando.
+    return d.slice(0, 2) + d.slice(-8);
+  };
+  const normalizeEmail = (v: string | null | undefined): string => (v ?? "").trim().toLowerCase();
+
+  const orfaos = (futuros ?? []).filter((a: any) => !a.client_id);
+  const telefonesOrfaos = new Set(orfaos.map((a: any) => chaveTelefone(a.attendee_phone)).filter(Boolean));
+  const emailsOrfaos = new Set(orfaos.map((a: any) => normalizeEmail(a.attendee_email)).filter(Boolean));
+
+  const temAgendamentoOrfao = (c: any): boolean => {
+    const tel = chaveTelefone(c.phone_digits);
+    if (tel && telefonesOrfaos.has(tel)) return true;
+    const mail = normalizeEmail(c.email);
+    return Boolean(mail) && emailsOrfaos.has(mail);
+  };
 
   const isInactive = (c: any) => Object.values(c.status_by_month ?? {}).some((s: any) => INACTIVE.has(s?.status));
 
@@ -158,6 +205,8 @@ Deno.serve(async (req: Request) => {
   for (const c of clients) {
     if (isInactive(c)) continue;
     if (jaAgendou.has(c.id)) continue;
+    // Agendou, mas o agendamento ficou sem ficha: não cobra.
+    if (temAgendamentoOrfao(c)) continue;
     const total = 5 + (c.extra_meetings ?? 0);
     const cycle = getNextMonths(c.start_month_year, total);
     const sbm = c.status_by_month ?? {};
