@@ -65,6 +65,40 @@ const dbToClient = (row: DbClientRow): Client => ({
   paymentDay: (row as any).payment_day ?? undefined
 });
 
+/**
+ * Só as colunas que a edição realmente mexeu.
+ *
+ * Existe pelo mesmo motivo do merge_meeting_data: mandar a ficha inteira
+ * a cada alteração fazia o navegador reescrever campos que ele não
+ * mudou, com valores que podiam estar velhos. Marcar um contrato como
+ * assinado não tem por que tocar no telefone, nos meses nem nos valores
+ * do contrato — e era assim que uma alteração de 15h desfazia o que o
+ * D4Sign tinha escrito às 10h.
+ *
+ * Chave ausente em `data` = coluna não vai no update.
+ */
+const clientPatchToDb = (data: Partial<Client>): Record<string, unknown> => {
+  const patch: Record<string, unknown> = {};
+  if ('name' in data) patch.name = data.name;
+  if ('phoneDigits' in data) patch.phone_digits = data.phoneDigits;
+  if ('startMonthYear' in data) patch.start_month_year = data.startMonthYear;
+  if ('startDate' in data) patch.start_date = data.startDate;
+  if ('sequenceInMonth' in data) patch.sequence_in_month = data.sequenceInMonth;
+  if ('groupColor' in data) patch.group_color = data.groupColor;
+  if ('statusByMonth' in data) patch.status_by_month = data.statusByMonth ?? {};
+  if ('extraMeetings' in data) patch.extra_meetings = data.extraMeetings ?? 0;
+  if ('closedAt' in data) patch.closed_at = data.closedAt ?? null;
+  if ('contractSigned' in data) patch.contract_signed = data.contractSigned ?? false;
+  if ('contractGrossValue' in data) patch.contract_gross_value = data.contractGrossValue ?? null;
+  if ('contractMachineRate' in data) patch.contract_machine_rate = data.contractMachineRate ?? null;
+  if ('contractValue' in data) patch.contract_value = data.contractValue ?? null;
+  if ('billingMonthOverride' in data) patch.billing_month_override = data.billingMonthOverride ?? null;
+  if ('paymentDay' in data) patch.payment_day = data.paymentDay ?? null;
+  if ('email' in data) patch.email = data.email ?? null;
+  if ('cpf' in data) patch.cpf = data.cpf ?? null;
+  return patch;
+};
+
 const clientToDb = (client: Client) => ({
   id: client.id,
   name: client.name,
@@ -207,6 +241,14 @@ const [billingPaymentStatus, setBillingPaymentStatus] = useState<Record<string, 
    * porque a partir do primeiro clique o estado deixa de ser null.
    */
   const [billingMonthIndex, setBillingMonthIndex] = useState<number | null>(null);
+  /**
+   * Quantas gravações de ficha estão subindo neste instante.
+   *
+   * Serve para a atualização automática não recarregar a lista por cima
+   * de uma alteração que ainda não terminou de gravar — o usuário veria
+   * o próprio clique "voltar atrás" por um segundo.
+   */
+  const escritasEmVoo = useRef(0);
   /**
    * Primeira coluna visível do Faturamento no computador.
    *
@@ -711,12 +753,19 @@ const addClient = async (data: Omit<Client, 'id' | 'statusByMonth' | 'groupColor
     const updatedLocal = clients.map(c => (c.id === id ? { ...c, ...data } : c));
     setClients(updatedLocal);
     setEditingClient(null);
-    const after = updatedLocal.find(c => c.id === id)!;
-    const { error } = await supabase.from('clients').update(clientToDb(after)).eq('id', id);
-    if (error) {
-      console.error('Erro ao atualizar client:', error);
-      setClients(prev => prev.map(c => (c.id === id ? before : c)));
-      alert(`Erro ao atualizar cliente no Supabase: ${error.message}`);
+    // Só as colunas alteradas: ver clientPatchToDb. Mandar a ficha
+    // inteira daqui desfazia o que o servidor tivesse escrito depois que
+    // esta tela carregou.
+    escritasEmVoo.current++;
+    try {
+      const { error } = await supabase.from('clients').update(clientPatchToDb(data)).eq('id', id);
+      if (error) {
+        console.error('Erro ao atualizar client:', error);
+        setClients(prev => prev.map(c => (c.id === id ? before : c)));
+        alert(`Erro ao atualizar cliente no Supabase: ${error.message}`);
+      }
+    } finally {
+      escritasEmVoo.current--;
     }
   };
 
@@ -978,15 +1027,68 @@ const addClient = async (data: Omit<Client, 'id' | 'statusByMonth' | 'groupColor
 
     setClients(prev => prev.map(c => c.id === clientId ? updatedClient : c));
 
-  const { error } = await supabase
-    .from('clients')
-    .update(clientToDb(updatedClient))
-    .eq('id', clientId);
+  /**
+   * A GRAVAÇÃO MANDA SÓ O QUE MUDOU — e quem funde é o banco.
+   *
+   * Até 15/12/2026 esta função mandava a ficha INTEIRA, montada a partir
+   * da cópia que o navegador carregou quando o sistema foi aberto. Essa
+   * cópia nunca se atualizava, então tudo que o servidor tivesse escrito
+   * no meio tempo era apagado por cima: data de agendamento que a função
+   * booking acabara de gravar, contrato que o D4Sign marcara como
+   * assinado, "realizada" vinda do cash-in. Foi o que sumiu com a data da
+   * Fabiana — o agendamento estava na agenda, vinculado, e a planilha
+   * vazia.
+   *
+   * Agora vai um recado pequeno ("no mês X, mude Y") e o banco funde em
+   * cima do valor que está lá NAQUELE INSTANTE, com a linha travada.
+   * Nenhum outro mês e nenhuma outra coluna são tocados.
+   *
+   * `null` apaga a chave: JSON não carrega `undefined`, então limpar o
+   * campo na tela precisa viajar como null explícito.
+   */
+  const patch: Record<string, unknown> = {};
+  if ('status' in updates) patch.status = updates.status ?? null;
+  if ('customDate' in updates) patch.customDate = updates.customDate ?? null;
+  if ('notified' in updates) patch.notified = updates.notified ?? null;
 
-  if (error) {
-    console.error('Erro ao atualizar reunião:', error);
-    setClients(prev => prev.map(c => c.id === clientId ? client : c));
-    alert(`Erro ao atualizar reunião no Supabase: ${error.message}`);
+  escritasEmVoo.current++;
+  try {
+    const { data: statusByMonthReal, error } = await supabase.rpc('merge_meeting_data', {
+      p_client_id: clientId,
+      p_month_key: monthYear,
+      p_patch: patch
+    });
+
+    if (error) {
+      console.error('Erro ao atualizar reunião:', error);
+      setClients(prev => prev.map(c => c.id === clientId ? client : c));
+      alert(`Erro ao atualizar reunião no Supabase: ${error.message}`);
+      return;
+    }
+
+    // O retorno é a ficha como ficou DE VERDADE. Usar ele aqui faz cada
+    // clique ressincronizar aquele cliente, em vez de afastá-lo do banco.
+    if (statusByMonthReal) {
+      setClients(prev => prev.map(c =>
+        c.id === clientId ? { ...c, statusByMonth: statusByMonthReal } : c
+      ));
+    }
+
+    // closed_at é coluna própria e só muda quando o contrato encerra.
+    // Gravada à parte, sozinha: escrever uma coluna escalar não atropela
+    // nada que o servidor tenha escrito em outra.
+    if (closedAt && closedAt !== client.closedAt) {
+      const { error: closedError } = await supabase
+        .from('clients')
+        .update({ closed_at: closedAt })
+        .eq('id', clientId);
+      if (closedError) {
+        console.error('Erro ao gravar a data de encerramento:', closedError);
+        alert(`A reunião foi salva, mas a data de encerramento não: ${closedError.message}`);
+      }
+    }
+  } finally {
+    escritasEmVoo.current--;
   }
 };
 
@@ -1005,6 +1107,45 @@ const addClient = async (data: Omit<Client, 'id' | 'statusByMonth' | 'groupColor
       .order('sequence_in_month', { ascending: true });
     if (!error && data) setClients(data.map(dbToClient));
   };
+
+  /**
+   * A lista de clientes volta a se atualizar sozinha.
+   *
+   * Ela era carregada UMA vez, no login, e ficava parada o resto do dia —
+   * enquanto a Conciliação se atualiza de 30 em 30 segundos e as Tarefas
+   * do Dia de 60 em 60. Numa aba aberta desde cedo (ou no aplicativo do
+   * celular, que não fecha nunca), a tela mostrava a situação de horas
+   * atrás: agendamento novo não aparecia, contrato recém-assinado
+   * continuava "pendente".
+   *
+   * Isso sozinho não era o bug que apagava dado — quem apagava era a
+   * gravação da ficha inteira, já corrigida. Mas ver dado velho é como se
+   * descobre tarde demais, e é o que fazia parecer que o sistema "tinha
+   * perdido" o que na verdade ele acabara de escrever.
+   *
+   * Duas defesas para não atropelar quem está digitando:
+   *  - só recarrega com a aba em primeiro plano;
+   *  - nunca recarrega com gravação em voo, senão o retorno do banco
+   *    passaria por cima da alteração otimista que ainda está subindo.
+   */
+  useEffect(() => {
+    if (!currentUser) return;
+
+    const atualizar = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (escritasEmVoo.current > 0) return;
+      reloadClients();
+    };
+
+    const id = setInterval(atualizar, 120000);
+    document.addEventListener('visibilitychange', atualizar);
+    window.addEventListener('focus', atualizar);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', atualizar);
+      window.removeEventListener('focus', atualizar);
+    };
+  }, [currentUser]);
 
   // Importa (uma vez) os agendamentos já existentes no eAgenda: casa por
   // telefone/nome só com clientes ATIVOS e preenche as datas. Não cria pendência
