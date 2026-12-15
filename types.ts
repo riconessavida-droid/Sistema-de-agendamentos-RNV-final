@@ -94,6 +94,8 @@ export interface EagendaBooking {
   personKey: string | null;
   attendeeName: string | null;
   attendeeEmail: string | null;
+  /** E.164 quando veio do eAgenda; vazio nos agendamentos antigos. */
+  attendeePhone: string | null;
   startDateTime: string;   // ISO
   monthKey: string;        // "2026-07"
   dayOfMonth: number;      // vira o customDate

@@ -98,6 +98,7 @@ const dbToBooking = (row: any): EagendaBooking => ({
   personKey: row.person_key ?? null,
   attendeeName: row.attendee_name ?? null,
   attendeeEmail: row.attendee_email ?? null,
+  attendeePhone: row.attendee_phone ?? null,
   startDateTime: row.start_datetime,
   monthKey: row.month_key,
   dayOfMonth: row.day_of_month,
@@ -221,7 +222,7 @@ const [billingPaymentStatus, setBillingPaymentStatus] = useState<Record<string, 
   const [importWindow, setImportWindow] = useState<number>(45);
   const [editingBooking, setEditingBooking] = useState<string | null>(null);
   const [manualClientId, setManualClientId] = useState<string | null>(null);
-  const [conciliationFilter, setConciliationFilter] = useState<'all' | 'pending' | 'done'>('all');
+  const [conciliationFilter, setConciliationFilter] = useState<'all' | 'pending' | 'done' | 'noclient'>('all');
   const [conciliationSearch, setConciliationSearch] = useState('');
 
   // Tarefas do Dia: o que o sistema REALMENTE disparou (reminder_log) e o
@@ -1164,17 +1165,37 @@ const addClient = async (data: Omit<Client, 'id' | 'statusByMonth' | 'groupColor
    * é exatamente o caso em que o cliente é cobrado depois de já ter
    * agendado.
    */
-  const agendamentosSemFicha = useMemo(() => {
+  const agendamentosSemFichaLista = useMemo(() => {
     const agora = new Date().toISOString();
-    const doNosso = ownAppointments.filter(a => !a.clientId && a.startsAt >= agora);
-    const doEagenda = boardBookings.filter(
-      b => !b.matchedClientId
+    const doNosso = ownAppointments
+      .filter(a => !a.clientId && a.startsAt >= agora)
+      .map(a => ({
+        chave: `own-${a.id}`,
+        nome: a.attendeeName ?? 'Sem nome',
+        telefone: a.attendeePhone ?? null,
+        email: a.attendeeEmail ?? null,
+        quando: a.startsAt,
+        origem: 'nosso link' as const
+      }));
+
+    const doEagenda = boardBookings
+      .filter(b => !b.matchedClientId
         && b.conciliationStatus === 'PENDING'
         && b.startDateTime >= agora
-        && b.eventStatus !== 'CANCELED'
-    );
-    return doNosso.length + doEagenda.length;
+        && b.eventStatus !== 'CANCELED')
+      .map(b => ({
+        chave: `ea-${b.appointmentKey}`,
+        nome: b.attendeeName ?? 'Sem nome',
+        telefone: b.attendeePhone,
+        email: b.attendeeEmail ?? null,
+        quando: b.startDateTime,
+        origem: 'eAgenda' as const
+      }));
+
+    return [...doNosso, ...doEagenda].sort((a, b) => a.quando.localeCompare(b.quando));
   }, [ownAppointments, boardBookings]);
+
+  const agendamentosSemFicha = agendamentosSemFichaLista.length;
 
   // Detecta clientes duplicados: mesmo telefone (quase certo) ou mesmo 1º+2º nome
   // (conferir). Agrupa para o admin apagar o registro errado.
@@ -1266,6 +1287,7 @@ const addClient = async (data: Omit<Client, 'id' | 'statusByMonth' | 'groupColor
           personKey: null,
           attendeeName: a.attendeeName,
           attendeeEmail: a.attendeeEmail,
+          attendeePhone: a.attendeePhone,
           startDateTime: a.startsAt,
           monthKey: dia.slice(0, 7),
           dayOfMonth: Number(dia.slice(8, 10)),
@@ -3610,39 +3632,28 @@ const billingData = useMemo(() => {
               <div>
                 <h2 className="text-2xl font-black text-slate-800 flex items-center gap-2">
                   <CalendarClock className="w-6 h-6 text-yellow-500" />
-                  Conciliação do eAgenda
+                  Conciliação de agendamentos
                 </h2>
                 <p className="text-sm text-slate-500 mt-1">
-                  Seus clientes ativos cruzados com o eAgenda. Quem agenda entra sozinho.
-                  Use "Importar" só uma vez para acertar a base atual.
+                  Seus clientes ativos cruzados com as reuniões marcadas. Quem agenda pelo
+                  link entra sozinho; aqui você confere e acerta o que ficou de fora.
                 </p>
               </div>
               <div className="flex items-center gap-2">
-                {currentUser.role === UserRole.ADMIN && (
-                  <>
-                    <select
-                      value={importWindow}
-                      onChange={e => setImportWindow(Number(e.target.value))}
-                      disabled={importing}
-                      title="Janela de dias para trás e para frente"
-                      className="rounded-lg border border-slate-200 px-2 py-2 text-sm text-slate-600 focus:outline-none focus:ring-2 focus:ring-yellow-400"
-                    >
-                      <option value={15}>±15 dias</option>
-                      <option value={30}>±30 dias</option>
-                      <option value={45}>±45 dias</option>
-                      <option value={60}>±60 dias</option>
-                      <option value={90}>±90 dias</option>
-                    </select>
-                    <button
-                      onClick={runImport}
-                      disabled={importing}
-                      className="flex items-center gap-2 px-4 py-2 rounded-lg bg-yellow-500 hover:bg-yellow-600 disabled:opacity-50 text-white text-sm font-bold transition-colors"
-                    >
-                      <DownloadCloud className={`w-4 h-4 ${importing ? 'animate-pulse' : ''}`} />
-                      {importing ? 'Importando…' : 'Importar do eAgenda'}
-                    </button>
-                  </>
-                )}
+                {/*
+                  O botão "Importar do eAgenda" saiu daqui em 15/12/2026.
+
+                  O eAgenda não recebe mais agendamento: nenhum cliente tem
+                  o link dele. A importação era de uso único, para acertar a
+                  base na migração, e já fez o que tinha que fazer. Deixar
+                  um botão que puxa de uma agenda morta é convite a
+                  reimportar lixo antigo por engano.
+
+                  A FUNÇÃO continua existindo (runImport) e os dados antigos
+                  do eAgenda continuam sendo lidos: eles ainda sustentam
+                  reuniões passadas e a checagem de horário ocupado. O que
+                  saiu foi só a porta na tela.
+                */}
                 <button
                   onClick={loadBoard}
                   className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 text-sm font-semibold transition-colors"
@@ -3664,12 +3675,17 @@ const billingData = useMemo(() => {
                   tela com zero vira paisagem; este acende e some.
                 */}
                 {agendamentosSemFicha > 0 && (
-                  <span
-                    className="px-3 py-1 rounded-full bg-red-100 text-red-700 font-bold"
-                    title="Reunião futura marcada que não está ligada a nenhuma ficha — a data não entrou na planilha e o cliente continua sendo cobrado"
+                  <button
+                    onClick={() => setConciliationFilter(conciliationFilter === 'noclient' ? 'all' : 'noclient')}
+                    className={`px-3 py-1 rounded-full font-bold transition-colors ${
+                      conciliationFilter === 'noclient'
+                        ? 'bg-red-500 text-white'
+                        : 'bg-red-100 text-red-700 hover:bg-red-200'
+                    }`}
+                    title="Ver quem agendou sem ter ficha no sistema"
                   >
                     ⚠ {agendamentosSemFicha} agendamento(s) sem ficha
-                  </span>
+                  </button>
                 )}
               </div>
               <div className="flex items-center gap-2">
@@ -3696,8 +3712,81 @@ const billingData = useMemo(() => {
               </div>
             </div>
 
-            {/* Placar: SISTEMA (ativos) × eAGENDA */}
-            <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+            {/*
+              QUEM AGENDOU SEM TER FICHA.
+
+              A ficha só nasce quando o contrato é assinado — o D4Sign é
+              quem cria. Então esta lista é, na prática, a lista de quem
+              marcou reunião e ainda NÃO assinou o contrato. Era um número
+              vermelho sem nomes: dizia que havia problema e não dizia com
+              quem, então não dava para correr atrás de ninguém.
+            */}
+            {conciliationFilter === 'noclient' && (
+              <div className="bg-white rounded-xl border border-red-200 overflow-hidden">
+                <div className="px-4 py-3 bg-red-50 border-b border-red-200">
+                  <p className="text-[11px] font-black uppercase tracking-widest text-red-700">
+                    Agendou e não tem ficha ({agendamentosSemFichaLista.length})
+                  </p>
+                  <p className="text-xs text-red-600/80 mt-0.5">
+                    A ficha nasce na assinatura do contrato. Quem está aqui marcou reunião e,
+                    quase sempre, ainda não assinou — é a lista de quem cobrar.
+                  </p>
+                </div>
+
+                {agendamentosSemFichaLista.length === 0 ? (
+                  <div className="text-center py-12 text-slate-400 text-sm">Ninguém nessa situação agora 🎉</div>
+                ) : (
+                  <div className="divide-y divide-slate-100">
+                    {agendamentosSemFichaLista.map(item => {
+                      const digitos = (item.telefone ?? '').replace(/\D/g, '');
+                      const whats = digitos.length >= 10
+                        ? `https://wa.me/${digitos.startsWith('55') ? digitos : `55${digitos}`}`
+                        : null;
+                      const quando = new Date(item.quando);
+                      return (
+                        <div key={item.chave} className="px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-slate-800">{item.nome}</p>
+                            <p className="text-xs text-slate-400">
+                              {item.telefone || 'sem telefone'}
+                              {item.email ? ` · ${item.email}` : ''}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-3">
+                            <div className="text-right">
+                              <p className="text-sm font-black text-slate-700">
+                                {quando.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' })}
+                                {' · '}
+                                {quando.toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit' })}
+                              </p>
+                              <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">{item.origem}</p>
+                            </div>
+                            {whats && (
+                              <a
+                                href={whats}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="px-3 py-1.5 rounded-lg bg-green-50 text-green-700 border border-green-200 text-[11px] font-black uppercase tracking-widest hover:bg-green-100 transition-colors"
+                              >
+                                WhatsApp
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <p className="px-4 py-3 text-xs text-slate-400 border-t border-slate-100">
+                  Se alguém daqui já é cliente seu e só não foi reconhecido, use o filtro
+                  <b> Sem agendamento</b> e ligue o agendamento à ficha dele por lá.
+                </p>
+              </div>
+            )}
+
+            {/* Placar: SISTEMA (ativos) × agendamentos */}
+            <div className={`bg-white rounded-xl border border-slate-200 overflow-hidden ${conciliationFilter === 'noclient' ? 'hidden' : ''}`}>
               <div className="grid grid-cols-2 bg-slate-50 border-b border-slate-200 text-[11px] font-black uppercase tracking-widest text-slate-500">
                 <div className="px-4 py-3 border-r border-slate-200 bg-yellow-50">Sistema ({conciliationStats.total} ativos)</div>
                 <div className="px-4 py-3">Agendamento</div>
