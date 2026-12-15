@@ -98,7 +98,10 @@ const dbToBooking = (row: any): EagendaBooking => ({
   personKey: row.person_key ?? null,
   attendeeName: row.attendee_name ?? null,
   attendeeEmail: row.attendee_email ?? null,
-  attendeePhone: row.attendee_phone ?? null,
+  // A tabela do eAgenda NÃO tem coluna de telefone: ele chega no webhook
+  // e fica guardado só dentro do payload cru. Ler row.attendee_phone
+  // devolvia vazio sempre — a coluna nunca existiu.
+  attendeePhone: row.raw?.data?.attendees?.[0]?.phone ?? null,
   startDateTime: row.start_datetime,
   monthKey: row.month_key,
   dayOfMonth: row.day_of_month,
